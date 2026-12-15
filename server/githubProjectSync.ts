@@ -33,6 +33,7 @@ const EXCLUDED_FILES = new Set([
   'Thumbs.db',
   'package-lock.json',
   'bun.lock',
+  '.admin-auth.json',
 ]);
 
 export interface CollectedProjectFile {
@@ -55,9 +56,16 @@ type GitTreeEntry =
       content: string;
     };
 
-export function computeGitBlobSha(buffer: Buffer): string {
+export function computeGitBlobSha(
+  buffer: Buffer,
+  algorithm: 'sha1' | 'sha256' = 'sha1',
+): string {
   const header = Buffer.from(`blob ${buffer.length}\0`, 'utf8');
-  return crypto.createHash('sha1').update(header).update(buffer).digest('hex');
+  return crypto
+    .createHash(algorithm)
+    .update(header)
+    .update(buffer)
+    .digest('hex');
 }
 
 function tryDecodeStrictUtf8(buffer: Buffer, base64: string): string | null {
@@ -328,11 +336,14 @@ export async function pushProjectToGitHub(
   const treeEntries: GitTreeEntry[] = [];
   let blobPostCount = 0;
 
+  const hashAlgorithm: 'sha1' | 'sha256' =
+    headCommitSha.length === 64 ? 'sha256' : 'sha1';
+
   // Upload sequentially with polite pacing to respect GitHub Secondary Rate Limits,
   // and embed small UTF-8 files inline in git/trees to eliminate ~85% of blob POST calls.
   for (const file of files) {
     const buffer = Buffer.from(file.contentBase64, 'base64');
-    const localSha = computeGitBlobSha(buffer);
+    const localSha = computeGitBlobSha(buffer, hashAlgorithm);
     const existingSha = remoteBlobShaByPath.get(file.path);
 
     if (existingSha && existingSha === localSha) {

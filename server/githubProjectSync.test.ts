@@ -240,3 +240,74 @@ test('pushProjectToGitHub skips uploading binary blobs whose git SHA already mat
     await fs.rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('shouldExcludeEntry excludes .admin-auth.json and pushProjectToGitHub supports SHA-256 repository blob deduplication', async () => {
+  assert.equal(shouldExcludeEntry('android-signing/.admin-auth.json', false), true);
+  assert.equal(shouldExcludeEntry('android-signing/public-distribution.json', false), false);
+
+  const { computeGitBlobSha } = await import('./githubProjectSync.ts');
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'gh-sha256-test-'));
+  const binaryBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const expectedSha256 = computeGitBlobSha(binaryBytes, 'sha256');
+  assert.equal(expectedSha256.length, 64);
+
+  const headCommitSha256 = 'a'.repeat(64);
+  const baseTreeSha256 = 'b'.repeat(64);
+  const blobUploads: string[] = [];
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method || 'GET';
+
+    if (url.endsWith('/repos/guru/sha256-repo') && method === 'GET') {
+      return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
+    }
+    if (url.endsWith('/git/ref/heads/main') && method === 'GET') {
+      return new Response(JSON.stringify({ object: { sha: headCommitSha256 } }), { status: 200 });
+    }
+    if (url.endsWith(`/git/commits/${headCommitSha256}`) && method === 'GET') {
+      return new Response(JSON.stringify({ tree: { sha: baseTreeSha256 } }), { status: 200 });
+    }
+    if (url.includes(`/git/trees/${baseTreeSha256}?recursive=1`) && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          tree: [{ path: 'logo.png', type: 'blob', sha: expectedSha256 }],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith('/git/blobs') && method === 'POST') {
+      blobUploads.push(url);
+      return new Response(JSON.stringify({ sha: 'c'.repeat(64) }), { status: 201 });
+    }
+    if (url.endsWith('/git/trees') && method === 'POST') {
+      return new Response(JSON.stringify({ sha: 'd'.repeat(64) }), { status: 201 });
+    }
+    if (url.endsWith('/git/commits') && method === 'POST') {
+      return new Response(JSON.stringify({ sha: 'e'.repeat(64) }), { status: 201 });
+    }
+    if (url.endsWith('/git/refs/heads/main') && method === 'PATCH') {
+      return new Response(JSON.stringify({ ref: 'refs/heads/main' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ message: 'Unexpected call' }), { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    await fs.writeFile(path.join(tempRoot, 'logo.png'), binaryBytes);
+    await fs.writeFile(path.join(tempRoot, 'README.md'), '# SHA-256 Repo');
+
+    const result = await pushProjectToGitHub({
+      token: 'gho_test',
+      owner: 'guru',
+      repo: 'sha256-repo',
+      workspaceRoot: tempRoot,
+      fetchFn: mockFetch,
+    });
+
+    assert.equal(result.commitSha, 'e'.repeat(64));
+    assert.equal(blobUploads.length, 0);
+  } finally {
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
