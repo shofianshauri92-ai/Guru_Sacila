@@ -20,6 +20,7 @@ import {
 import type { AppDatabase } from '../types';
 import { isSafeGitHubUrl, isTrustedOAuthOrigin } from '../lib/oauthOrigin';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { tryParseJsonResponse } from '../utils/http';
 
 interface GitHubUser {
   login: string;
@@ -165,6 +166,7 @@ export const GitHubIntegrationCard: React.FC<GitHubIntegrationCardProps> = ({
   const [workflowAvailable, setWorkflowAvailable] = useState(false);
   const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
   const [latestRelease, setLatestRelease] = useState<LatestApkRelease | null>(null);
+  const [rateLimitPausedUntil, setRateLimitPausedUntil] = useState(0);
   const [signingStatus, setSigningStatus] = useState<AndroidSigningStatus | null>(null);
   const [signingPackageId, setSigningPackageId] = useState('id.sch.guruadminpro.app');
   const [generatedKeystore, setGeneratedKeystore] =
@@ -280,12 +282,25 @@ export const GitHubIntegrationCard: React.FC<GitHubIntegrationCardProps> = ({
         `/api/github/workflows?owner=${encodeURIComponent(repo.owner)}&repo=${encodeURIComponent(repo.name)}`,
         { credentials: 'include' },
       );
+      if (resp.status === 429) {
+        const errData = await tryParseJsonResponse<{ error?: string }>(resp);
+        setRateLimitPausedUntil(Date.now() + 90_000);
+        setStatusMsg({
+          tone: 'error',
+          text:
+            errData?.error ||
+            'GitHub membatasi permintaan sementara (Secondary Rate Limit). Polling dijeda otomatis selama 90 detik.',
+        });
+        return;
+      }
       if (!resp.ok) return;
-      const data = (await resp.json()) as {
+      const data = await tryParseJsonResponse<{
         available: boolean;
         runs: WorkflowRun[];
         latestRelease?: LatestApkRelease | null;
-      };
+      }>(resp);
+      if (!data) return;
+      setRateLimitPausedUntil(0);
       setWorkflowAvailable(Boolean(data.available));
       setWorkflowRuns(data.runs || []);
       setLatestRelease(data.latestRelease ?? null);
@@ -352,15 +367,17 @@ export const GitHubIntegrationCard: React.FC<GitHubIntegrationCardProps> = ({
 
   useEffect(() => {
     if (!connected || !selectedRepo) return;
+    if (rateLimitPausedUntil > Date.now()) return;
     const hasActiveRun = workflowRuns.some(
       (r) => r.status === 'queued' || r.status === 'in_progress',
     );
     if (!hasActiveRun) return;
     const timer = window.setInterval(() => {
+      if (Date.now() < rateLimitPausedUntil) return;
       void fetchWorkflows(selectedRepo);
-    }, 8000);
+    }, 15_000);
     return () => window.clearInterval(timer);
-  }, [connected, selectedRepo, workflowRuns, fetchWorkflows]);
+  }, [connected, selectedRepo, workflowRuns, fetchWorkflows, rateLimitPausedUntil]);
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
@@ -595,16 +612,18 @@ export const GitHubIntegrationCard: React.FC<GitHubIntegrationCardProps> = ({
           branch: selectedRepo.defaultBranch,
         }),
       });
-      const data = (await resp.json()) as {
+      const data = await tryParseJsonResponse<{
         ok?: boolean;
         fileCount?: number;
         commitUrl?: string;
         error?: string;
-      };
-      if (!resp.ok || !data.ok) {
+      }>(resp);
+      if (!resp.ok || !data?.ok) {
         setStatusMsg({
           tone: 'error',
-          text: data.error || 'Gagal mengirim kode & workflow APK ke GitHub.',
+          text:
+            data?.error ||
+            'Gagal mengirim kode & workflow APK ke GitHub.',
         });
         return;
       }
@@ -613,8 +632,7 @@ export const GitHubIntegrationCard: React.FC<GitHubIntegrationCardProps> = ({
         text: `Kode aplikasi & workflow Android (.APK) (${data.fileCount ?? 0} file) berhasil dikirim ke ${selectedRepo.fullName}. Klik "Jalankan Build" untuk membuat file .APK!`,
         linkUrl: data.commitUrl,
       });
-      void fetchWorkflows(selectedRepo);
-      setTimeout(() => void fetchWorkflows(selectedRepo), 2000);
+      setTimeout(() => void fetchWorkflows(selectedRepo), 2500);
     } catch {
       setStatusMsg({
         tone: 'error',

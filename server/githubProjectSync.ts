@@ -1,9 +1,18 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {
+  fetchGitHubWithRetry,
+  readGitHubError,
+  sleep,
+} from './githubHttp.ts';
 
 const GITHUB_API_BASE = 'https://api.github.com';
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
-const BLOB_UPLOAD_CONCURRENCY = 6;
+const MAX_INLINE_TEXT_FILE_BYTES = 150 * 1024;
+const MAX_TREE_BATCH_BYTES = 450 * 1024;
+const MAX_TREE_BATCH_ENTRIES = 120;
+const SERIAL_MUTATION_DELAY_MS = 180;
 
 const EXCLUDED_DIRS = new Set([
   'node_modules',
@@ -30,6 +39,34 @@ export interface CollectedProjectFile {
   path: string;
   contentBase64: string;
   size: number;
+}
+
+type GitTreeEntry =
+  | {
+      path: string;
+      mode: '100644';
+      type: 'blob';
+      sha: string;
+    }
+  | {
+      path: string;
+      mode: '100644';
+      type: 'blob';
+      content: string;
+    };
+
+export function computeGitBlobSha(buffer: Buffer): string {
+  const header = Buffer.from(`blob ${buffer.length}\0`, 'utf8');
+  return crypto.createHash('sha1').update(header).update(buffer).digest('hex');
+}
+
+function tryDecodeStrictUtf8(buffer: Buffer, base64: string): string | null {
+  if (buffer.length > MAX_INLINE_TEXT_FILE_BYTES) return null;
+  const text = buffer.toString('utf8');
+  if (Buffer.from(text, 'utf8').toString('base64') !== base64) {
+    return null;
+  }
+  return text;
 }
 
 export function shouldExcludeEntry(
@@ -121,25 +158,31 @@ function githubApiHeaders(token: string): Record<string, string> {
   };
 }
 
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  limit: number,
-  worker: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let cursor = 0;
+function splitTreeEntriesIntoBatches(entries: GitTreeEntry[]): GitTreeEntry[][] {
+  const batches: GitTreeEntry[][] = [];
+  let current: GitTreeEntry[] = [];
+  let currentBytes = 0;
 
-  async function runWorker(): Promise<void> {
-    while (cursor < items.length) {
-      const idx = cursor;
-      cursor += 1;
-      results[idx] = await worker(items[idx]!);
+  for (const entry of entries) {
+    const entryBytes =
+      'content' in entry ? Buffer.byteLength(entry.content, 'utf8') : 128;
+    if (
+      current.length > 0 &&
+      (current.length >= MAX_TREE_BATCH_ENTRIES ||
+        currentBytes + entryBytes > MAX_TREE_BATCH_BYTES)
+    ) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
     }
+    current.push(entry);
+    currentBytes += entryBytes;
   }
 
-  const workerCount = Math.min(limit, Math.max(1, items.length));
-  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-  return results;
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
 }
 
 export interface PushProjectOptions {
@@ -150,6 +193,7 @@ export interface PushProjectOptions {
   workspaceRoot: string;
   commitMessage?: string;
   fetchFn?: typeof fetch;
+  mutationDelayMs?: number;
 }
 
 export interface PushProjectResult {
@@ -170,15 +214,20 @@ export async function pushProjectToGitHub(
     workspaceRoot,
     commitMessage = `chore: sync GURU ADMIN PRO source & Android APK workflow (${new Date().toISOString()})`,
     fetchFn = globalThis.fetch,
+    mutationDelayMs = options.fetchFn ? 0 : SERIAL_MUTATION_DELAY_MS,
   } = options;
 
   const headers = githubApiHeaders(token);
   const repoBaseUrl = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const ghFetch = (url: string, init?: RequestInit) =>
+    fetchGitHubWithRetry(url, init, {
+      fetchFn,
+      sleepFn: options.fetchFn ? async () => {} : sleep,
+    });
 
-  const repoResp = await fetchFn(repoBaseUrl, { headers });
+  const repoResp = await ghFetch(repoBaseUrl, { headers });
   if (!repoResp.ok) {
-    const errBody = (await repoResp.json().catch(() => ({}))) as { message?: string };
-    throw new Error(errBody.message || 'Gagal mengakses repositori GitHub.');
+    throw await readGitHubError(repoResp, 'Gagal mengakses repositori GitHub.');
   }
   const repoInfo = (await repoResp.json()) as {
     default_branch?: string;
@@ -195,14 +244,14 @@ export async function pushProjectToGitHub(
     throw new Error('Tidak ada file proyek yang dapat dikirim ke GitHub.');
   }
 
-  let refResp = await fetchFn(
+  let refResp = await ghFetch(
     `${repoBaseUrl}/git/ref/heads/${encodedBranch}`,
     { headers },
   );
 
   // Empty repositories return 404 or 409 on Git Data endpoints until seeded with an initial commit
   if (refResp.status === 404 || refResp.status === 409) {
-    const seedResp = await fetchFn(`${repoBaseUrl}/contents/README.md`, {
+    const seedResp = await ghFetch(`${repoBaseUrl}/contents/README.md`, {
       method: 'PUT',
       headers,
       body: JSON.stringify({
@@ -215,20 +264,22 @@ export async function pushProjectToGitHub(
       }),
     });
     if (!seedResp.ok) {
-      const seedErr = (await seedResp.json().catch(() => ({}))) as { message?: string };
-      throw new Error(
-        seedErr.message || 'Gagal menginisialisasi branch awal di repositori GitHub.',
+      throw await readGitHubError(
+        seedResp,
+        'Gagal menginisialisasi branch awal di repositori GitHub.',
       );
     }
-    refResp = await fetchFn(
+    refResp = await ghFetch(
       `${repoBaseUrl}/git/ref/heads/${encodedBranch}`,
       { headers },
     );
   }
 
   if (!refResp.ok) {
-    const refErr = (await refResp.json().catch(() => ({}))) as { message?: string };
-    throw new Error(refErr.message || `Branch ${targetBranch} tidak ditemukan di repositori.`);
+    throw await readGitHubError(
+      refResp,
+      `Branch ${targetBranch} tidak ditemukan di repositori.`,
+    );
   }
 
   const refData = (await refResp.json()) as { object?: { sha?: string } };
@@ -237,12 +288,15 @@ export async function pushProjectToGitHub(
     throw new Error('SHA commit terakhir repositori tidak tersedia.');
   }
 
-  const headCommitResp = await fetchFn(
+  const headCommitResp = await ghFetch(
     `${repoBaseUrl}/git/commits/${encodeURIComponent(headCommitSha)}`,
     { headers },
   );
   if (!headCommitResp.ok) {
-    throw new Error('Gagal membaca commit terakhir dari GitHub.');
+    throw await readGitHubError(
+      headCommitResp,
+      'Gagal membaca commit terakhir dari GitHub.',
+    );
   }
   const headCommitData = (await headCommitResp.json()) as { tree?: { sha?: string } };
   const baseTreeSha = headCommitData.tree?.sha;
@@ -250,66 +304,127 @@ export async function pushProjectToGitHub(
     throw new Error('Base tree SHA repositori tidak ditemukan.');
   }
 
-  const treeEntries = await mapWithConcurrency(
-    files,
-    BLOB_UPLOAD_CONCURRENCY,
-    async (file) => {
-      const blobResp = await fetchFn(`${repoBaseUrl}/git/blobs`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          content: file.contentBase64,
-          encoding: 'base64',
-        }),
-      });
-      if (!blobResp.ok) {
-        const blobErr = (await blobResp.json().catch(() => ({}))) as { message?: string };
-        throw new Error(
-          blobErr.message || `Gagal mengunggah file ${file.path} ke GitHub.`,
-        );
-      }
-      const blobData = (await blobResp.json()) as { sha?: string };
-      if (!blobData.sha) {
-        throw new Error(`Blob SHA kosong untuk file ${file.path}.`);
-      }
-      return {
-        path: file.path,
-        mode: '100644' as const,
-        type: 'blob' as const,
-        sha: blobData.sha,
+  // Fetch existing remote tree once so unchanged files (especially binaries) don't trigger extra POST /git/blobs
+  const remoteBlobShaByPath = new Map<string, string>();
+  try {
+    const existingTreeResp = await ghFetch(
+      `${repoBaseUrl}/git/trees/${encodeURIComponent(baseTreeSha)}?recursive=1`,
+      { headers },
+    );
+    if (existingTreeResp.ok) {
+      const existingTreeData = (await existingTreeResp.json()) as {
+        tree?: Array<{ path?: string; type?: string; sha?: string }>;
       };
-    },
-  );
-
-  const treeResp = await fetchFn(`${repoBaseUrl}/git/trees`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      base_tree: baseTreeSha,
-      tree: treeEntries,
-    }),
-  });
-  if (!treeResp.ok) {
-    const treeErr = (await treeResp.json().catch(() => ({}))) as { message?: string };
-    throw new Error(treeErr.message || 'Gagal membuat Git tree di GitHub.');
-  }
-  const treeData = (await treeResp.json()) as { sha?: string };
-  if (!treeData.sha) {
-    throw new Error('Git tree SHA tidak tersedia.');
+      for (const item of existingTreeData.tree || []) {
+        if (item.type === 'blob' && item.path && item.sha) {
+          remoteBlobShaByPath.set(item.path, item.sha);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal optimization; proceed without remote blob cache
   }
 
-  const commitResp = await fetchFn(`${repoBaseUrl}/git/commits`, {
+  const treeEntries: GitTreeEntry[] = [];
+  let blobPostCount = 0;
+
+  // Upload sequentially with polite pacing to respect GitHub Secondary Rate Limits,
+  // and embed small UTF-8 files inline in git/trees to eliminate ~85% of blob POST calls.
+  for (const file of files) {
+    const buffer = Buffer.from(file.contentBase64, 'base64');
+    const localSha = computeGitBlobSha(buffer);
+    const existingSha = remoteBlobShaByPath.get(file.path);
+
+    if (existingSha && existingSha === localSha) {
+      treeEntries.push({
+        path: file.path,
+        mode: '100644',
+        type: 'blob',
+        sha: existingSha,
+      });
+      continue;
+    }
+
+    const inlineText = tryDecodeStrictUtf8(buffer, file.contentBase64);
+    if (inlineText !== null) {
+      treeEntries.push({
+        path: file.path,
+        mode: '100644',
+        type: 'blob',
+        content: inlineText,
+      });
+      continue;
+    }
+
+    if (blobPostCount > 0 && mutationDelayMs > 0) {
+      await sleep(mutationDelayMs);
+    }
+    blobPostCount += 1;
+
+    const blobResp = await ghFetch(`${repoBaseUrl}/git/blobs`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        content: file.contentBase64,
+        encoding: 'base64',
+      }),
+    });
+    if (!blobResp.ok) {
+      throw await readGitHubError(
+        blobResp,
+        `Gagal mengunggah file ${file.path} ke GitHub.`,
+      );
+    }
+    const blobData = (await blobResp.json()) as { sha?: string };
+    if (!blobData.sha) {
+      throw new Error(`Blob SHA kosong untuk file ${file.path}.`);
+    }
+    treeEntries.push({
+      path: file.path,
+      mode: '100644',
+      type: 'blob',
+      sha: blobData.sha,
+    });
+  }
+
+  const treeBatches = splitTreeEntriesIntoBatches(treeEntries);
+  let currentTreeSha = baseTreeSha;
+  for (let i = 0; i < treeBatches.length; i += 1) {
+    if (i > 0 && mutationDelayMs > 0) {
+      await sleep(mutationDelayMs);
+    }
+    const treeResp = await ghFetch(`${repoBaseUrl}/git/trees`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        base_tree: currentTreeSha,
+        tree: treeBatches[i],
+      }),
+    });
+    if (!treeResp.ok) {
+      throw await readGitHubError(treeResp, 'Gagal membuat Git tree di GitHub.');
+    }
+    const treeData = (await treeResp.json()) as { sha?: string };
+    if (!treeData.sha) {
+      throw new Error('Git tree SHA tidak tersedia.');
+    }
+    currentTreeSha = treeData.sha;
+  }
+
+  if (mutationDelayMs > 0) {
+    await sleep(mutationDelayMs);
+  }
+  const commitResp = await ghFetch(`${repoBaseUrl}/git/commits`, {
     method: 'POST',
     headers,
     body: JSON.stringify({
       message: commitMessage,
-      tree: treeData.sha,
+      tree: currentTreeSha,
       parents: [headCommitSha],
     }),
   });
   if (!commitResp.ok) {
-    const commitErr = (await commitResp.json().catch(() => ({}))) as { message?: string };
-    throw new Error(commitErr.message || 'Gagal membuat commit baru di GitHub.');
+    throw await readGitHubError(commitResp, 'Gagal membuat commit baru di GitHub.');
   }
   const commitData = (await commitResp.json()) as {
     sha?: string;
@@ -319,7 +434,10 @@ export async function pushProjectToGitHub(
     throw new Error('Commit SHA baru tidak tersedia.');
   }
 
-  const updateRefResp = await fetchFn(
+  if (mutationDelayMs > 0) {
+    await sleep(mutationDelayMs);
+  }
+  const updateRefResp = await ghFetch(
     `${repoBaseUrl}/git/refs/heads/${encodedBranch}`,
     {
       method: 'PATCH',
@@ -331,9 +449,9 @@ export async function pushProjectToGitHub(
     },
   );
   if (!updateRefResp.ok) {
-    const refPatchErr = (await updateRefResp.json().catch(() => ({}))) as { message?: string };
-    throw new Error(
-      refPatchErr.message || 'Gagal memperbarui branch utama di GitHub.',
+    throw await readGitHubError(
+      updateRefResp,
+      'Gagal memperbarui branch utama di GitHub.',
     );
   }
 

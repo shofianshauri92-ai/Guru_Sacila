@@ -168,6 +168,74 @@ test('pushProjectToGitHub seeds empty repo when ref returns 409 and creates comm
         (c) => c.method === 'PATCH' && c.url.endsWith('/git/refs/heads/main'),
       ),
     );
+    // All UTF-8 text files are embedded inline in /git/trees without bursting /git/blobs
+    assert.equal(
+      calls.filter((c) => c.url.endsWith('/git/blobs')).length,
+      0,
+    );
+  } finally {
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('pushProjectToGitHub skips uploading binary blobs whose git SHA already matches remote tree', async () => {
+  const { computeGitBlobSha } = await import('./githubProjectSync.ts');
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'gh-dedupe-test-'));
+  const binaryBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0x00, 0xfe]);
+  const expectedSha = computeGitBlobSha(binaryBytes);
+  const blobUploads: string[] = [];
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method || 'GET';
+
+    if (url.endsWith('/repos/guru/app-repo') && method === 'GET') {
+      return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
+    }
+    if (url.endsWith('/git/ref/heads/main') && method === 'GET') {
+      return new Response(JSON.stringify({ object: { sha: 'commit-1' } }), { status: 200 });
+    }
+    if (url.endsWith('/git/commits/commit-1') && method === 'GET') {
+      return new Response(JSON.stringify({ tree: { sha: 'tree-1' } }), { status: 200 });
+    }
+    if (url.includes('/git/trees/tree-1?recursive=1') && method === 'GET') {
+      return new Response(
+        JSON.stringify({
+          tree: [{ path: 'icon.png', type: 'blob', sha: expectedSha }],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith('/git/blobs') && method === 'POST') {
+      blobUploads.push(url);
+      return new Response(JSON.stringify({ sha: 'uploaded-blob-sha' }), { status: 201 });
+    }
+    if (url.endsWith('/git/trees') && method === 'POST') {
+      return new Response(JSON.stringify({ sha: 'tree-2' }), { status: 201 });
+    }
+    if (url.endsWith('/git/commits') && method === 'POST') {
+      return new Response(JSON.stringify({ sha: 'commit-2' }), { status: 201 });
+    }
+    if (url.endsWith('/git/refs/heads/main') && method === 'PATCH') {
+      return new Response(JSON.stringify({ ref: 'refs/heads/main' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ message: 'Unexpected call' }), { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    await fs.writeFile(path.join(tempRoot, 'icon.png'), binaryBytes);
+    await fs.writeFile(path.join(tempRoot, 'README.md'), '# Updated');
+
+    const result = await pushProjectToGitHub({
+      token: 'gho_test',
+      owner: 'guru',
+      repo: 'app-repo',
+      workspaceRoot: tempRoot,
+      fetchFn: mockFetch,
+    });
+
+    assert.equal(result.fileCount, 2);
+    assert.equal(blobUploads.length, 0);
   } finally {
     await fs.rm(tempRoot, { recursive: true, force: true });
   }

@@ -20,6 +20,11 @@ import {
 } from './server/oauthHelpers.ts';
 import { pushProjectToGitHub } from './server/githubProjectSync.ts';
 import {
+  fetchGitHubWithRetry,
+  GitHubApiError,
+  readGitHubError,
+} from './server/githubHttp.ts';
+import {
   buildAssetLinksPayload,
   generatePermanentKeystore,
   getGitHubAndroidSigningStatus,
@@ -269,12 +274,16 @@ app.get('/api/github/repos', async (req, res) => {
   }
 
   try {
-    const ghResp = await fetch(
+    const ghResp = await fetchGitHubWithRetry(
       `${GITHUB_API_BASE}/user/repos?sort=updated&per_page=30&affiliation=owner,collaborator`,
       { headers: githubHeaders(token) },
     );
     if (!ghResp.ok) {
-      res.status(ghResp.status).json({ error: 'Gagal mengambil daftar repositori GitHub.' });
+      const err = await readGitHubError(
+        ghResp,
+        'Gagal mengambil daftar repositori GitHub.',
+      );
+      res.status(err.status).json({ error: err.message });
       return;
     }
     const repos = (await ghResp.json()) as Array<{
@@ -330,7 +339,7 @@ app.post('/api/github/repos', async (req, res) => {
   }
 
   try {
-    const ghResp = await fetch(`${GITHUB_API_BASE}/user/repos`, {
+    const ghResp = await fetchGitHubWithRetry(`${GITHUB_API_BASE}/user/repos`, {
       method: 'POST',
       headers: {
         ...githubHeaders(token),
@@ -346,6 +355,14 @@ app.post('/api/github/repos', async (req, res) => {
         auto_init: true,
       }),
     });
+    if (!ghResp.ok) {
+      const err = await readGitHubError(
+        ghResp,
+        'Gagal membuat repositori GitHub.',
+      );
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
     const data = (await ghResp.json()) as {
       id?: number;
       name?: string;
@@ -357,8 +374,8 @@ app.post('/api/github/repos', async (req, res) => {
       owner?: { login: string };
       message?: string;
     };
-    if (!ghResp.ok || !data.id || !data.owner) {
-      res.status(ghResp.status).json({
+    if (!data.id || !data.owner) {
+      res.status(502).json({
         error: data.message || 'Gagal membuat repositori GitHub.',
       });
       return;
@@ -420,7 +437,9 @@ app.post('/api/github/backup', async (req, res) => {
     const checkUrl = targetBranch
       ? `${contentsUrl}?ref=${encodeURIComponent(targetBranch)}`
       : contentsUrl;
-    const existingResp = await fetch(checkUrl, { headers: githubHeaders(token) });
+    const existingResp = await fetchGitHubWithRetry(checkUrl, {
+      headers: githubHeaders(token),
+    });
     if (existingResp.ok) {
       const existingData = (await existingResp.json()) as { sha?: string };
       existingSha = existingData.sha;
@@ -438,7 +457,7 @@ app.post('/api/github/backup', async (req, res) => {
     if (existingSha) putBody['sha'] = existingSha;
     if (targetBranch) putBody['branch'] = targetBranch;
 
-    const putResp = await fetch(contentsUrl, {
+    const putResp = await fetchGitHubWithRetry(contentsUrl, {
       method: 'PUT',
       headers: {
         ...githubHeaders(token),
@@ -447,17 +466,20 @@ app.post('/api/github/backup', async (req, res) => {
       body: JSON.stringify(putBody),
     });
 
+    if (!putResp.ok) {
+      const err = await readGitHubError(
+        putResp,
+        'Gagal mengunggah backup ke repositori GitHub.',
+      );
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+
     const putData = (await putResp.json()) as {
       commit?: { html_url?: string; sha?: string };
       content?: { html_url?: string };
       message?: string;
     };
-    if (!putResp.ok) {
-      res.status(putResp.status).json({
-        error: putData.message || 'Gagal mengunggah backup ke repositori GitHub.',
-      });
-      return;
-    }
 
     res.json({
       ok: true,
@@ -498,7 +520,9 @@ app.get('/api/github/backup', async (req, res) => {
     : baseUrl;
 
   try {
-    const ghResp = await fetch(fetchUrl, { headers: githubHeaders(token) });
+    const ghResp = await fetchGitHubWithRetry(fetchUrl, {
+      headers: githubHeaders(token),
+    });
     if (ghResp.status === 404) {
       res.status(404).json({
         error: `File ${BACKUP_FILE_PATH} belum ditemukan di repositori ${owner}/${repo}.`,
@@ -506,7 +530,11 @@ app.get('/api/github/backup', async (req, res) => {
       return;
     }
     if (!ghResp.ok) {
-      res.status(ghResp.status).json({ error: 'Gagal mengambil backup dari GitHub.' });
+      const err = await readGitHubError(
+        ghResp,
+        'Gagal mengambil backup dari GitHub.',
+      );
+      res.status(err.status).json({ error: err.message });
       return;
     }
     const fileData = (await ghResp.json()) as { content?: string; encoding?: string };
@@ -540,10 +568,22 @@ app.get('/api/github/workflows', async (req, res) => {
     const runsUrl = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/build-native-apps.yml/runs?per_page=5`;
     const releaseUrl = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/tags/latest-android-apk`;
 
-    const [ghResp, releaseResp] = await Promise.all([
-      fetch(runsUrl, { headers: githubHeaders(token) }),
-      fetch(releaseUrl, { headers: githubHeaders(token) }).catch(() => null),
-    ]);
+    const ghResp = await fetchGitHubWithRetry(runsUrl, {
+      headers: githubHeaders(token),
+    });
+    if (ghResp.status === 429 || ghResp.status === 403) {
+      const err = await readGitHubError(
+        ghResp,
+        'Gagal memeriksa workflow GitHub Actions.',
+      );
+      if (err.isRateLimit) {
+        res.status(429).json({ error: err.message, available: false, runs: [], latestRelease: null });
+        return;
+      }
+    }
+    const releaseResp = await fetchGitHubWithRetry(releaseUrl, {
+      headers: githubHeaders(token),
+    }).catch(() => null);
 
     let latestRelease: {
       tagName: string;
@@ -721,7 +761,7 @@ app.post('/api/github/workflows/dispatch', async (req, res) => {
 
   try {
     const dispatchUrl = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/build-native-apps.yml/dispatches`;
-    const ghResp = await fetch(dispatchUrl, {
+    const ghResp = await fetchGitHubWithRetry(dispatchUrl, {
       method: 'POST',
       headers: {
         ...githubHeaders(token),
@@ -730,12 +770,11 @@ app.post('/api/github/workflows/dispatch', async (req, res) => {
       body: JSON.stringify({ ref }),
     });
     if (!ghResp.ok) {
-      const errBody = (await ghResp.json().catch(() => ({}))) as { message?: string };
-      res.status(ghResp.status).json({
-        error:
-          errBody.message ||
-          'Workflow build-native-apps.yml belum tersedia di repositori ini atau gagal dijalankan.',
-      });
+      const err = await readGitHubError(
+        ghResp,
+        'Workflow build-native-apps.yml belum tersedia di repositori ini atau gagal dijalankan.',
+      );
+      res.status(err.status).json({ error: err.message });
       return;
     }
     res.json({ ok: true });
@@ -781,11 +820,12 @@ app.post('/api/github/push-project', async (req, res) => {
     });
     res.json({ ok: true, ...result });
   } catch (err) {
+    const status = err instanceof GitHubApiError ? err.status : 500;
     const message =
       err instanceof Error
         ? err.message
         : 'Gagal mengirim kode proyek dan workflow APK ke GitHub.';
-    res.status(500).json({ error: message });
+    res.status(status).json({ error: message });
   }
 });
 
@@ -895,11 +935,12 @@ app.post('/api/github/android-signing/generate', async (req, res) => {
       savedSecrets,
     });
   } catch (err) {
+    const status = err instanceof GitHubApiError ? err.status : 400;
     const message =
       err instanceof Error
         ? err.message
         : 'Gagal membuat dan menyimpan keystore permanen ke GitHub.';
-    res.status(400).json({ error: message });
+    res.status(status).json({ error: message });
   }
 });
 
@@ -984,11 +1025,12 @@ app.post('/api/github/android-signing/upload', async (req, res) => {
       savedSecrets,
     });
   } catch (err) {
+    const status = err instanceof GitHubApiError ? err.status : 400;
     const message =
       err instanceof Error
         ? err.message
         : 'Gagal memverifikasi atau menyimpan keystore ke GitHub.';
-    res.status(400).json({ error: message });
+    res.status(status).json({ error: message });
   }
 });
 
@@ -1037,11 +1079,12 @@ app.post('/api/github/android-signing/adi', async (req, res) => {
     });
     res.json({ ok: true });
   } catch (err) {
+    const status = err instanceof GitHubApiError ? err.status : 500;
     const message =
       err instanceof Error
         ? err.message
         : 'Gagal menyimpan adi-registration.properties ke GitHub Secrets.';
-    res.status(500).json({ error: message });
+    res.status(status).json({ error: message });
   }
 });
 

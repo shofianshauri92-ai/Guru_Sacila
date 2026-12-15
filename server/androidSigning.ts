@@ -5,6 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import sodium from 'libsodium-wrappers';
+import {
+  fetchGitHubWithRetry,
+  readGitHubError,
+  sleep,
+} from './githubHttp.ts';
 
 const execFileAsync = promisify(execFile);
 const GITHUB_API_BASE = 'https://api.github.com';
@@ -446,13 +451,17 @@ export async function upsertGitHubActionsSecrets(options: {
   const { token, owner, repo, secrets, fetchFn = globalThis.fetch } = options;
   const headers = githubApiHeaders(token);
   const baseUrl = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/secrets`;
+  const ghFetch = (url: string, init?: RequestInit) =>
+    fetchGitHubWithRetry(url, init, {
+      fetchFn,
+      sleepFn: options.fetchFn ? async () => {} : sleep,
+    });
 
-  const pkResp = await fetchFn(`${baseUrl}/public-key`, { headers });
+  const pkResp = await ghFetch(`${baseUrl}/public-key`, { headers });
   if (!pkResp.ok) {
-    const errBody = (await pkResp.json().catch(() => ({}))) as { message?: string };
-    throw new Error(
-      errBody.message ||
-        'Gagal mengambil public key GitHub Actions Secrets. Pastikan repositori memberi akses Admin/Secrets.',
+    throw await readGitHubError(
+      pkResp,
+      'Gagal mengambil public key GitHub Actions Secrets. Pastikan repositori memberi akses Admin/Secrets.',
     );
   }
   const pkData = (await pkResp.json()) as { key_id?: string; key?: string };
@@ -461,9 +470,14 @@ export async function upsertGitHubActionsSecrets(options: {
   }
 
   const savedNames: string[] = [];
-  for (const [name, value] of Object.entries(secrets)) {
+  const entries = Object.entries(secrets);
+  for (let i = 0; i < entries.length; i += 1) {
+    const [name, value] = entries[i]!;
+    if (i > 0 && !options.fetchFn) {
+      await sleep(180);
+    }
     const encryptedValue = await encryptGitHubSecret(pkData.key, value);
-    const putResp = await fetchFn(`${baseUrl}/${encodeURIComponent(name)}`, {
+    const putResp = await ghFetch(`${baseUrl}/${encodeURIComponent(name)}`, {
       method: 'PUT',
       headers,
       body: JSON.stringify({
@@ -472,9 +486,9 @@ export async function upsertGitHubActionsSecrets(options: {
       }),
     });
     if (!putResp.ok) {
-      const errBody = (await putResp.json().catch(() => ({}))) as { message?: string };
-      throw new Error(
-        errBody.message || `Gagal menyimpan GitHub Secret ${name}.`,
+      throw await readGitHubError(
+        putResp,
+        `Gagal menyimpan GitHub Secret ${name}.`,
       );
     }
     savedNames.push(name);
@@ -492,7 +506,14 @@ export async function getGitHubAndroidSigningStatus(options: {
   const headers = githubApiHeaders(token);
   const url = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/secrets?per_page=100`;
 
-  const resp = await fetchFn(url, { headers });
+  const resp = await fetchGitHubWithRetry(
+    url,
+    { headers },
+    {
+      fetchFn,
+      sleepFn: options.fetchFn ? async () => {} : sleep,
+    },
+  );
   if (!resp.ok) {
     return {
       configured: false,
